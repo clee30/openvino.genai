@@ -44,3 +44,4 @@ decord==0.6.0; platform_system != "Darwin"
 opencv-python==5.0.0.93
 # - kokoro TTS
 kokoro==0.9.4
+misaki[zh]==0.9.4  # zh front end for the text2speech_misaki.py sample test
