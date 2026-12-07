@@ -13,6 +13,7 @@ import re
 import string
 import logging
 import tarfile
+import unicodedata
 import datasets
 import itertools
 import transformers
@@ -255,6 +256,16 @@ def normalize_text(text: str) -> str:
     text = text.translate(str.maketrans("", "", string.punctuation))
     text = re.sub(r"\s+", " ", text)
     return text.strip()
+
+
+def normalize_cjk_text(text: str) -> str:
+    """Normalize a transcript of a language written without word separators (zh, ja).
+
+    Character error rate needs the characters alone: whisper adds its own punctuation and spacing, and NFKC folds
+    full-width digits/letters and half-width katakana onto their normal forms so they do not count as substitutions.
+    """
+    text = unicodedata.normalize("NFKC", text).lower()
+    return "".join(char for char in text if not char.isspace() and not unicodedata.category(char).startswith("P"))
 
 
 @contextmanager

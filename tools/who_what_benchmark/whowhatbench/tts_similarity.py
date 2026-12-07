@@ -6,6 +6,8 @@ import argparse
 import json
 import logging
 import math
+import re
+from pathlib import Path
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
@@ -15,12 +17,20 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-from .utils import normalize_text, patch_speechbrain_lazy_import_guard_for_windows
+from .kokoro_phonemes import normalize_language
+from .utils import normalize_text, normalize_cjk_text, patch_speechbrain_lazy_import_guard_for_windows
 
 
 DEFAULT_WHISPER_MODEL = "base.en"
 WHISPER_SAMPLE_RATE = 16000
 LOGGER = logging.getLogger(__name__)
+
+# Languages written without word separators: their content score is a character error rate, and their audio needs a
+# multilingual whisper model with an explicit language, because the default `base.en` cannot transcribe them at all.
+CER_LANGUAGES = {"zh": "zh", "ja": "ja"}
+
+# An English-only whisper model (`base.en`, `small.en-q5_1`, `ggml-base.en.bin`) cannot transcribe zh or ja.
+ENGLISH_ONLY_WHISPER_MODEL = re.compile(r"[.\-_]en($|[-_.])")
 
 
 @dataclass
@@ -167,11 +177,22 @@ class TTSSimilarityEvaluator:
         self,
         whisper_model: str = DEFAULT_WHISPER_MODEL,
         scoring_config: Optional[ScoringConfig] = None,
+        language: str = "",
     ):
         self.whisper_model_name = whisper_model
         self.cfg = scoring_config or ScoringConfig()
+        self.language = normalize_language(language)
+        self.whisper_language = CER_LANGUAGES.get(self.language, "")
         self._whisper = None
         self._speaker_model = None
+        if self.whisper_language and ENGLISH_ONLY_WHISPER_MODEL.search(
+            Path(self.whisper_model_name.strip()).name.lower()
+        ):
+            raise ValueError(
+                f"Content scoring for '{self.language}' needs a multilingual whisper model, got "
+                f"'{self.whisper_model_name}' (an English-only model). Pass --tts-eval-whisper-model base "
+                "(or small/medium)."
+            )
 
     @property
     def whisper(self):
@@ -210,8 +231,25 @@ class TTSSimilarityEvaluator:
         if sr != WHISPER_SAMPLE_RATE:
             audio = librosa.resample(audio, orig_sr=sr, target_sr=WHISPER_SAMPLE_RATE)
 
-        segments = self.whisper.transcribe(audio)
+        kwargs = {"language": self.whisper_language} if self.whisper_language else {}
+        segments = self.whisper.transcribe(audio, **kwargs)
         return " ".join(seg.text.strip() for seg in segments).strip()
+
+    def content_error_rate(self, target_tx: str, reference_tx: str) -> tuple[str, Optional[float], str, str]:
+        """Score a target transcript against a reference one: CER for zh/ja, WER otherwise.
+
+        Returns the metric name, its value, and the two normalized transcripts.
+        """
+        from jiwer import cer as jiwer_cer, wer as jiwer_wer
+
+        if self.whisper_language:
+            # No word boundaries to score: compare characters, with punctuation and whitespace removed.
+            norm_tgt = normalize_cjk_text(target_tx)
+            norm_ref = normalize_cjk_text(reference_tx)
+            return "CER", safe_float(jiwer_cer(norm_ref, norm_tgt)), norm_tgt, norm_ref
+        norm_tgt = normalize_text(target_tx)
+        norm_ref = normalize_text(reference_tx)
+        return "WER", safe_float(jiwer_wer(norm_ref, norm_tgt)), norm_tgt, norm_ref
 
     def compute_speaker_similarity(self, target_audio: np.ndarray, reference_audio: np.ndarray, sr: int) -> float:
         import torch
@@ -232,8 +270,6 @@ class TTSSimilarityEvaluator:
         reference_path: str,
         verbose: bool = False,
     ) -> Scores:
-        from jiwer import wer as jiwer_wer
-
         if verbose:
             LOGGER.setLevel(logging.DEBUG)
         else:
@@ -271,16 +307,13 @@ class TTSSimilarityEvaluator:
         # Content
         target_tx = self.transcribe(target_audio, sr)
         reference_tx = self.transcribe(reference_audio, sr)
-        norm_tgt = normalize_text(target_tx)
-        norm_ref = normalize_text(reference_tx)
-
-        wer_ref_norm = safe_float(jiwer_wer(norm_ref, norm_tgt))
-        content_score = linear_distance_score(wer_ref_norm, 0.0, self.cfg.content_wer_bad)
+        error_rate_name, error_metric, norm_tgt, norm_ref = self.content_error_rate(target_tx, reference_tx)
+        content_score = linear_distance_score(error_metric, 0.0, self.cfg.content_wer_bad)
 
         _log(verbose, "--- Content ---")
         _log(verbose, f"Reference transcript: {reference_tx}")
         _log(verbose, f"Target transcript:    {target_tx}")
-        _log(verbose, f"Normalized WER (target vs reference): {wer_ref_norm}")
+        _log(verbose, f"Normalized {error_rate_name} (target vs reference): {error_metric}")
         _log(verbose, f"Normalized transcripts match: {norm_tgt == norm_ref}")
         _log(verbose)
 
@@ -406,11 +439,13 @@ def evaluate_tts_similarity(
     reference_path: str,
     whisper_model: str = DEFAULT_WHISPER_MODEL,
     scoring_config: Optional[ScoringConfig] = None,
+    language: str = "",
     verbose: bool = False,
 ) -> Scores:
     evaluator = TTSSimilarityEvaluator(
         whisper_model=whisper_model,
         scoring_config=scoring_config,
+        language=language,
     )
     return evaluator.evaluate(target_path, reference_path, verbose=verbose)
 
@@ -424,6 +459,11 @@ def main() -> int:
     p.add_argument("--target", required=True)
     p.add_argument("--reference", required=True)
     p.add_argument("--whisper-model", default=DEFAULT_WHISPER_MODEL)
+    p.add_argument(
+        "--language",
+        default="",
+        help="Speech language of the pair (zh/ja score a character error rate and need a multilingual --whisper-model).",
+    )
     p.add_argument("--json-out", default=None)
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args()
@@ -435,6 +475,7 @@ def main() -> int:
         target_path=args.target,
         reference_path=args.reference,
         whisper_model=args.whisper_model,
+        language=args.language,
         verbose=args.verbose,
     )
 

@@ -381,6 +381,47 @@ wwb --target-model ov_Kokoro-82M --gt-data kokoro_test/gt.csv --model-type speec
 
 For Kokoro, `--speech-voice` is optional. If not specified, it will default to `"af_heart"`. For *optimum* and *genai* modes, you can alternatively use `--speaker_embeddings <model>/voices/<voice>.bin`.
 
+#### Kokoro with Chinese or Japanese
+
+OpenVINO GenAI has no Kokoro text front end for `zh` and `ja`: it serves them with `input_type="phonemes"`, where the
+caller runs the G2P. WWB does that for you with [misaki](https://github.com/hexgrad/misaki), the front end the Kokoro
+reference pipeline uses. For `zh` the two are the same misaki path, so the arms differ only by the acoustic model; for
+`ja` Kokoro's pipeline defaults to misaki's cutlet backend while WWB uses its pyopenjtalk backend (no MeCab dictionary),
+so that comparison also carries the front-end difference.
+
+```sh
+pip install "misaki[zh]"                  # Chinese front end
+pip install "misaki[ja]" pyopenjtalk-plus  # Japanese front end (needs a dictionary back end)
+
+# Collect reference audio with the Kokoro HF baseline (zh voice from the model card).
+wwb --base-model hexgrad/Kokoro-82M --gt-data kokoro_zh/gt.csv --model-type speech-generation --hf \
+    --speech-voice zf_xiaobei --speech-language zh --tts-eval-whisper-model base
+
+# Compute metrics with the GenAI target: WWB phonemizes each prompt and sends input_type=phonemes.
+wwb --target-model ov_Kokoro-82M --gt-data kokoro_zh/gt.csv --model-type speech-generation --genai \
+    --output kokoro_zh/genai --speech-voice zf_xiaobei --speech-language zh --tts-eval-whisper-model base
+```
+
+Notes for these two languages:
+* `zh` and `ja` are written without word separators, so the content score is a character error rate (CER) instead of a
+  word error rate, and the transcriber gets the language explicitly.
+* `--tts-eval-whisper-model` must be multilingual (`base`, `small`, `medium`): the default `base.en` cannot transcribe
+  Chinese or Japanese, and WWB refuses it for these languages rather than reporting a meaningless score.
+* The `ja` reference arm (`--hf`) runs Kokoro's `KPipeline`, whose default Japanese backend is cutlet and needs a
+  MeCab dictionary: install `unidic-lite`, or run `python -m unidic download` if the full `unidic` package is installed.
+  WWB's own `ja` G2P uses misaki's pyopenjtalk backend and needs no dictionary.
+* Use a voice of the matching language (`zf_*`/`zm_*` for zh, `jf_*`/`jm_*` for ja). The voice list is in
+  [VOICES.md](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md).
+* Prompts come from the `zh` and `ja` sections of `whowhatbench/prompts/speech_generation_prompts.yaml`, selected by
+  `--speech-language`; other languages fall back to the English prompt set.
+* misaki's `ja` output is mapped onto Kokoro's alphabet (ASCII `g` to the IPA script g, precomposed letters with a
+  palatal hook decomposed into the base consonant plus the palatalisation mark) because GenAI rejects symbols outside
+  the model vocabulary instead of dropping them.
+* Keep Latin words out of `zh` and `ja` prompts: misaki's legacy `zh` path leaves an English word unconverted and
+  GenAI then rejects the payload (naming the offending symbols) instead of dropping them the way the Kokoro reference
+  pipeline does, so a mixed-language prompt cannot be compared between the two arms. The shipped prompt sets contain
+  no Latin text for this reason.
+
 #### Qwen3 TTS
 
 Before exporting models, install extra dependencies:

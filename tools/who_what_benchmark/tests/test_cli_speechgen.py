@@ -132,6 +132,9 @@ def run_test(
             GT_FILE,
             "--model-type",
             model_type,
+            # The evaluator flags have to match the runs above: they select the prompt-aware transcriber and the
+            # content metric (zh/ja need a multilingual whisper model and score a CER).
+            *execution_args,
         ]
     )
     genai_score_no_gen = get_overall_score(output)
@@ -170,6 +173,40 @@ def test_tts_kokoro(model_id, model_type, speech_voice, speech_language, optimum
         genai_threshold=genai_threshold,
         tmp_path=tmp_path,
         execution_args=["--speech-voice", speech_voice, "--speech-language", speech_language],
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_type", "speech_voice", "speech_language", "optimum_threshold", "genai_threshold"),
+    [
+        # zh: GenAI has no Kokoro text front end, so WWB phonemizes with misaki and sends input_type=phonemes.
+        # The content score is a CER over a multilingual whisper model, hence the explicit whisper model.
+        # ja is implemented the same way but not run here: it needs misaki[ja] + pyopenjtalk-plus, and the --hf
+        # reference arm additionally needs a MeCab dictionary (unidic-lite) for Kokoro's cutlet backend.
+        ("hexgrad/Kokoro-82M", "speech-generation", "zf_xiaobei", "zh", 0.90, 0.90),
+    ],
+)
+def test_tts_kokoro_phoneme_language(
+    model_id, model_type, speech_voice, speech_language, optimum_threshold, genai_threshold, tmp_path
+):
+    if sys.platform == "darwin":
+        pytest.xfail("CVS-187265")
+
+    run_test(
+        model_id=model_id,
+        model_type=model_type,
+        speaker_embeddings=None,
+        optimum_threshold=optimum_threshold,
+        genai_threshold=genai_threshold,
+        tmp_path=tmp_path,
+        execution_args=[
+            "--speech-voice",
+            speech_voice,
+            "--speech-language",
+            speech_language,
+            "--tts-eval-whisper-model",
+            "base",
+        ],
     )
 
 

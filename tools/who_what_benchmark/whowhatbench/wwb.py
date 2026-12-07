@@ -17,6 +17,7 @@ from PIL import Image
 from datasets import load_dataset
 from typing import Any, Optional
 
+from whowhatbench.kokoro_phonemes import is_phoneme_language, normalize_language, phonemize
 from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
 from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
@@ -468,7 +469,11 @@ def parse_args():
         type=str,
         default="",
         help="Speech-generation language. For Qwen3 this can be values such as English, Chinese, or Auto. "
-        "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh."
+        "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh. "
+        "GenAI has no Kokoro text front end for zh and ja, so WWB phonemizes the prompt with misaki "
+        "(pip install 'misaki[zh]' or 'misaki[ja]' pyopenjtalk-plus) and sends input_type=phonemes for them; "
+        "their content score is a character error rate and needs a multilingual whisper model "
+        "(--tts-eval-whisper-model base). "
         "For speech-recognition: the language forced during transcription, in the form the model expects. "
         "FunASR takes a code such as 'en', 'zh' or 'ja' and defaults to 'en'; Whisper takes a code such as 'en' "
         "and detects the language from the audio when unset; audio VLMs take a name such as "
@@ -504,7 +509,9 @@ def parse_args():
         "--tts-eval-whisper-model",
         type=str,
         default="base.en",
-        help="whisper model name for TTS similarity content scoring.",
+        help="whisper model name for TTS similarity content scoring. "
+        "An English-only model (`*.en`) cannot transcribe zh or ja: pass `base`, `small` or `medium` for those, "
+        "whose content score is a character error rate.",
     )
     parser.add_argument(
         "--vocoder_path",
@@ -1190,6 +1197,15 @@ def genai_gen_speech(
                     f"Voice embedding file {voice_path} has {speaker_data.size} values; expected {expected_flat_size}."
                 )
             speaker_embedding = ov.Tensor(speaker_data.reshape(expected_shape))
+
+        # GenAI has no Kokoro text front end for zh and ja, so the caller owns the G2P and sends phonemes. The language
+        # is normalized to the tag GenAI accepts, because a regional/script alias (zh-tw, ja-jp) is not a valid Kokoro
+        # language on the C++ side.
+        if _is_voice_pack_enabled_model(model) and is_phoneme_language(language):
+            phoneme_language = normalize_language(language)
+            prompt = phonemize(prompt, phoneme_language)
+            generation_properties["language"] = phoneme_language
+            generation_properties["input_type"] = "phonemes"
 
         result = model.generate(prompt, speaker_embedding, **generation_properties)
 

@@ -19,6 +19,7 @@ import yaml
 from importlib.resources import files
 from tqdm import tqdm
 
+from .kokoro_phonemes import normalize_language
 from .registry import register_evaluator, BaseEvaluator
 from .utils import normalize_text
 from .tts_similarity import (
@@ -47,6 +48,17 @@ QWEN3_VOICE_DESIGN_DEFAULT_INSTRUCT = (
     "though vowels still tighten when nervous"
 )
 LOGGER = logging.getLogger(__name__)
+
+
+def _prompt_language_key(language: str, prompt_data: dict) -> str:
+    """Pick the prompt set that matches the speech language, falling back to English."""
+    tag = normalize_language(language)
+    if tag in prompt_data:
+        return tag
+    primary_subtag = tag.split("-")[0]
+    if primary_subtag in prompt_data:
+        return primary_subtag
+    return "en"
 
 
 class _Speech:
@@ -310,7 +322,7 @@ class KokoroModelWrapper:
         if not isinstance(language, str) or language.strip() == "":
             return "a"
 
-        normalized = language.strip().lower()
+        normalized = normalize_language(language)
         lang_map = {
             "en-us": "a",
             "en-gb": "b",
@@ -914,6 +926,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         self._evaluator = TTSSimilarityEvaluator(
             whisper_model=self.whisper_model,
+            language=self.speech_language,
         )
 
         if base_model:
@@ -1139,7 +1152,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             prompts_file = getattr(model, "prompts_file", None) or PROMPTS_FILE
             data_path = files("whowhatbench.prompts").joinpath(prompts_file)
             prompt_data = yaml.safe_load(data_path.read_text(encoding="utf-8"))
-            data = pd.DataFrame.from_dict(prompt_data["en"])
+            data = pd.DataFrame.from_dict(prompt_data[_prompt_language_key(self.speech_language, prompt_data)])
 
         self._validate_required_columns(data, ["prompts"], "input prompt data")
         if self.num_samples is not None:
