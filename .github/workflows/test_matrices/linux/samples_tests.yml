@@ -65,6 +65,10 @@
   runner: aks-linux-4-cores-16gb
   components:
     - Speech_generation_samples
+  extra_cmd: |
+    # zh text front end so test_sample_text_to_speech_misaki_kokoro[zh] runs; ja is skipped because misaki[ja]
+    # needs a pyopenjtalk C++ source build plus the unidic dictionary.
+    python -m pip install "misaki[zh]==0.9.4"
 
 - name: Speech generation (Qwen3 TTS)
   extra_cmd: |

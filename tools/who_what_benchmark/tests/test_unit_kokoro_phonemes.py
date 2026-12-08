@@ -1,9 +1,14 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import numpy as np
+import openvino as ov
+import pandas as pd
 import pytest
 
+from whowhatbench import tts_similarity
 from whowhatbench.kokoro_phonemes import (
     ALPHABET_SUBSTITUTIONS,
     apply_alphabet_substitutions,
@@ -12,7 +17,13 @@ from whowhatbench.kokoro_phonemes import (
     phonemize,
     split_ja_pitch_trace,
 )
-from whowhatbench.speech_generation_evaluator import KOKORO_SPEAKER_EMB_SHAPE, KokoroModelWrapper, _prompt_language_key
+from whowhatbench.speech_generation_evaluator import (
+    CONTENT_SCORE_COL,
+    KOKORO_SPEAKER_EMB_SHAPE,
+    KokoroModelWrapper,
+    SpeechGenerationEvaluator,
+    _prompt_language_key,
+)
 from whowhatbench.tts_similarity import CER_LANGUAGES, TTSSimilarityEvaluator
 from whowhatbench.utils import normalize_cjk_text
 
@@ -239,6 +250,11 @@ class _FakeKokoroPipeline:
         return type("_Result", (), {"speeches": [speech]})()
 
 
+def _write_model_config(model_dir, config: dict):
+    """Write the model metadata a Kokoro export ships (mirrors what C++ resolve_backend reads)."""
+    (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+
 def _write_voice_pack(model_dir, voice="x"):
     voices = model_dir / "voices"
     voices.mkdir(parents=True, exist_ok=True)
@@ -260,6 +276,7 @@ def test_genai_gen_speech_sends_phonemes_only_for_zh_and_ja(
 ):
     from whowhatbench import wwb
 
+    _write_model_config(tmp_path, {"model_type": "kokoro"})
     _write_voice_pack(tmp_path)
     pipeline = _FakeKokoroPipeline(tmp_path)
     monkeypatch.setattr(wwb, "phonemize", lambda text, lang: f"<{lang}>:{text}")
@@ -285,9 +302,230 @@ def test_genai_gen_speech_leaves_a_model_without_voice_packs_alone(tmp_path, mon
     pipeline = _FakeKokoroPipeline()
     monkeypatch.setattr(wwb, "phonemize", lambda text, lang: f"<{lang}>:{text}")
 
-    # No voices/ directory: this is not a Kokoro voice-pack model, so the phoneme path must not engage.
+    # No model_dir and no config metadata: nothing marks this model as Kokoro, so the phoneme path must not engage.
     wwb.genai_gen_speech(pipeline, "\u4f60\u597d", language="zh")
 
     prompt, _, properties = pipeline.calls[-1]
     assert "input_type" not in properties
     assert prompt == "\u4f60\u597d"
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"model_type": "kokoro"}, True),
+        ({"export_model_type": "kokoro"}, True),
+        ({"architectures": ["KokoroForTextToSpeech"]}, True),
+        ({"vocab": {"a": 0}}, True),
+        ({"model_type": "speecht5"}, False),
+        ({"architectures": ["SpeechT5ForTextToSpeech"]}, False),
+    ],
+)
+def test_is_kokoro_genai_model_reads_config_json(tmp_path, config, expected):
+    from whowhatbench import wwb
+
+    if expected and config.get("vocab") is not None:
+        # The C++ backend needs both markers: a Kokoro-style vocab and the exported model graph.
+        (tmp_path / "openvino_model.xml").write_text("<net/>", encoding="utf-8")
+    _write_model_config(tmp_path, config)
+
+    model = type("_Model", (), {"model_dir": str(tmp_path)})()
+    assert wwb._is_kokoro_genai_model(model) is expected
+
+
+def test_is_kokoro_genai_model_reads_a_config_object(tmp_path):
+    from whowhatbench import wwb
+
+    class _Config:
+        model_type = "kokoro"
+
+    assert wwb._is_kokoro_genai_model(type("_Model", (), {"config": _Config()})())
+    assert wwb._is_kokoro_genai_model(type("_Model", (), {"config": {"export_model_type": "Kokoro"}})())
+    # A voice pack on its own is not Kokoro evidence, and neither is a missing config.
+    _write_voice_pack(tmp_path)
+    assert wwb._is_kokoro_genai_model(_FakeKokoroPipeline(tmp_path)) is False
+
+
+def test_is_kokoro_genai_model_is_false_without_any_metadata():
+    from whowhatbench import wwb
+
+    assert wwb._is_kokoro_genai_model(_FakeKokoroPipeline()) is False
+
+
+@pytest.mark.parametrize(
+    ("language", "expected_language"),
+    [("zh", "zh"), ("ja", "ja"), ("zh-tw", "zh"), ("ja-jp", "ja")],
+)
+def test_genai_gen_speech_phonemizes_a_kokoro_export_without_voice_packs(
+    tmp_path, monkeypatch, language, expected_language
+):
+    from whowhatbench import wwb
+
+    _write_model_config(tmp_path, {"model_type": "kokoro"})
+    pipeline = _FakeKokoroPipeline(tmp_path)
+    monkeypatch.setattr(wwb, "phonemize", lambda text, lang: f"<{lang}>:{text}")
+
+    # No voices/ directory and an explicit speaker embedding: the phoneme path has to come from the model
+    # metadata alone, and the embedding must be forwarded as-is (no voice-pack lookup).
+    wwb.genai_gen_speech(
+        pipeline,
+        "\u4f60\u597d",
+        speaker_embedding=np.zeros(KOKORO_SPEAKER_EMB_SHAPE, dtype=np.float32),
+        language=language,
+    )
+
+    prompt, speaker_embedding, properties = pipeline.calls[-1]
+    assert isinstance(speaker_embedding, ov.Tensor)
+    assert properties["language"] == expected_language
+    assert properties["input_type"] == "phonemes"
+    assert prompt == f"<{expected_language}>:\u4f60\u597d"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [None, {"model_type": "speecht5"}, {"architectures": ["SpeechT5ForTextToSpeech"]}],
+)
+def test_genai_gen_speech_skips_phonemes_for_a_non_kokoro_model(tmp_path, monkeypatch, config):
+    from whowhatbench import wwb
+
+    if config is not None:
+        _write_model_config(tmp_path, config)
+    # A voices/ directory is deliberately present: voice packs must not be what turns the phoneme path on.
+    _write_voice_pack(tmp_path)
+    pipeline = _FakeKokoroPipeline(tmp_path)
+    monkeypatch.setattr(wwb, "phonemize", lambda text, lang: f"<{lang}>:{text}")
+
+    wwb.genai_gen_speech(pipeline, "\u4f60\u597d", language="zh", voice="x")
+
+    prompt, speaker_embedding, properties = pipeline.calls[-1]
+    assert "input_type" not in properties
+    assert prompt == "\u4f60\u597d"
+    assert properties["language"] == "zh"
+    # The voice-pack branch is unaffected by the Kokoro gate and still resolves voices/x.bin.
+    assert speaker_embedding is not None
+
+
+class _FakeWhisper:
+    """Records the per-call whisper kwargs and replays scripted transcripts (target first, then reference)."""
+
+    def __init__(self, transcripts: list[str]):
+        self.calls: list[dict] = []
+        self._transcripts = list(transcripts)
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        return [type("_Segment", (), {"text": self._transcripts.pop(0)})()]
+
+
+def _write_evaluator_csv(path, rows: list[dict]) -> str:
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return str(path)
+
+
+def _stub_tts_audio(monkeypatch):
+    """Keep evaluate() cheap: identical synthetic audio on both sides, and a fixed speaker score."""
+    monkeypatch.setattr(tts_similarity, "load_audio_mono", lambda path: (np.zeros(8000, dtype=np.float32), 16000))
+    monkeypatch.setattr(
+        tts_similarity.TTSSimilarityEvaluator,
+        "compute_speaker_similarity",
+        lambda self, target, reference, sr: 1.0,
+    )
+
+
+def _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, whisper_model, speech_language, transcripts):
+    evaluator = SpeechGenerationEvaluator(
+        base_model=None,
+        gt_data=_write_evaluator_csv(tmp_path / "gt.csv", gt_rows),
+        whisper_model=whisper_model,
+        speech_language=speech_language,
+    )
+    evaluator._evaluator._whisper = _FakeWhisper(transcripts)
+    per_prompt, _ = evaluator.score(_write_evaluator_csv(tmp_path / "pred.csv", pred_rows))
+    return evaluator, per_prompt
+
+
+def test_score_uses_the_speech_language_of_each_row(tmp_path, monkeypatch):
+    _stub_tts_audio(monkeypatch)
+
+    gt_rows = [
+        {"prompts": "hello world", "audio": "ref0.wav", "speech_language": "en-us"},
+        {"prompts": "\u4f60\u597d", "audio": "ref1.wav", "speech_language": "zh"},
+    ]
+    pred_rows = [
+        {"prompts": "hello world", "audio": "tgt0.wav", "speech_language": "en-us"},
+        {"prompts": "\u4f60\u597d", "audio": "tgt1.wav", "speech_language": "zh"},
+    ]
+    # Transcripts differ by one word in row 0 (WER 0.5 -> content 0.0) and by one character in row 1 (CER 0.25 ->
+    # content ~0.29). Scoring row 1 with WER would give 0.0, so the two rows cannot be confused.
+    transcripts = ["hello world foo", "hello world", "\u4f60\u597d\u4e16", "\u4f60\u597d\u4e16\u754c"]
+
+    evaluator, per_prompt = _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, "base", "", transcripts)
+
+    assert evaluator._evaluator._whisper.calls == [{}, {}, {"language": "zh"}, {"language": "zh"}]
+    assert per_prompt[CONTENT_SCORE_COL].iloc[0] == 0.0
+    assert per_prompt[CONTENT_SCORE_COL].iloc[1] == pytest.approx(1 - 0.25 / 0.35, abs=1e-6)
+
+
+def test_generate_data_saves_the_effective_speech_language(tmp_path):
+    evaluator = SpeechGenerationEvaluator(
+        base_model=None,
+        gt_data=_write_evaluator_csv(tmp_path / "gt.csv", [{"prompts": "p0", "audio": "ref0.wav"}]),
+        test_data={"prompts": ["p0", "p1"], "speech_language": ["en-us", ""]},
+        whisper_model="base",
+        speech_language="zh",
+    )
+    languages = []
+
+    def _gen(model, prompt, **kwargs):
+        languages.append(kwargs["language"])
+        return np.zeros(1600, dtype=np.float32), 16000, ""
+
+    data = evaluator._generate_data(object(), gen_speech_fn=_gen, audio_dir=str(tmp_path / "reference"))
+
+    assert languages == ["en-us", "zh"]
+    assert list(data["speech_language"]) == ["en-us", "zh"]
+
+
+def test_score_raises_when_a_row_language_needs_a_multilingual_whisper(tmp_path, monkeypatch):
+    _stub_tts_audio(monkeypatch)
+
+    gt_rows = [{"prompts": "\u4f60\u597d", "audio": "ref0.wav", "speech_language": "zh"}]
+    pred_rows = [{"prompts": "\u4f60\u597d", "audio": "tgt0.wav", "speech_language": "zh"}]
+
+    # The evaluator was built with no language, so its constructor cannot catch this: base.en cannot transcribe the
+    # zh row, and failing with a clear message beats silently scoring an empty transcript.
+    with pytest.raises(ValueError, match="multilingual whisper model"):
+        _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, "base.en", "", ["\u4f60\u597d", "\u4f60\u597d"])
+
+
+def test_score_falls_back_to_the_evaluator_language_for_csvs_without_one(tmp_path, monkeypatch):
+    _stub_tts_audio(monkeypatch)
+
+    # Saved CSVs predating the speech_language column keep working through the evaluator-level language.
+    gt_rows = [{"prompts": "\u4f60\u597d", "audio": "ref0.wav"}]
+    pred_rows = [{"prompts": "\u4f60\u597d", "audio": "tgt0.wav"}]
+    transcripts = ["\u4f60\u597d\u4e16", "\u4f60\u597d\u4e16\u754c"]
+
+    evaluator, per_prompt = _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, "base", "zh", transcripts)
+
+    assert evaluator._evaluator._whisper.calls == [{"language": "zh"}, {"language": "zh"}]
+    assert per_prompt[CONTENT_SCORE_COL].iloc[0] == pytest.approx(1 - 0.25 / 0.35, abs=1e-6)
+
+
+def test_evaluate_tts_similarity_positional_call_stays_verbose(monkeypatch):
+    calls = {}
+
+    def _fake_evaluate(self, target_path, reference_path, verbose=False, language=None):
+        calls["paths"] = (target_path, reference_path)
+        calls["verbose"] = verbose
+        calls["evaluator_language"] = self.language
+        return tts_similarity.Scores(speaker=1.0, content=1.0, duration=1.0, acoustic=1.0, overall=1.0)
+
+    monkeypatch.setattr(tts_similarity.TTSSimilarityEvaluator, "evaluate", _fake_evaluate)
+
+    scores = tts_similarity.evaluate_tts_similarity("t.wav", "r.wav", "base", None, True)
+
+    assert calls["paths"] == ("t.wav", "r.wav")
+    assert calls["verbose"] is True
+    assert calls["evaluator_language"] == ""
+    assert scores.overall == 1.0

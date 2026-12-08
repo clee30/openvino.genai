@@ -20,7 +20,7 @@ from typing import Any, Optional
 from whowhatbench.kokoro_phonemes import is_phoneme_language, normalize_language, phonemize
 from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
-from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
+from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support, read_model_json
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
 from whowhatbench.artifacts_manager import Metrics
@@ -1141,6 +1141,49 @@ def _is_voice_pack_enabled_model(model):
     return voices_dir.is_dir()
 
 
+def _is_kokoro_genai_model(model) -> bool:
+    """Is this a Kokoro text-to-speech model, judged from its metadata rather than from a voices/ directory?
+
+    A Kokoro export does not have to ship voice packs, and a voices/ directory is not Kokoro-specific, so
+    `voices/` alone cannot decide. The checks mirror the C++ `Text2SpeechPipeline` backend resolution, which
+    accepts the Kokoro architecture name or a Kokoro-style `vocab` next to an `openvino_model.xml`.
+    """
+    config = getattr(model, "config", None)
+    if isinstance(config, dict):
+        model_type = str(config.get("model_type", ""))
+        export_model_type = str(config.get("export_model_type", ""))
+    elif config is not None:
+        model_type = str(getattr(config, "model_type", ""))
+        export_model_type = str(getattr(config, "export_model_type", ""))
+    else:
+        model_type = export_model_type = ""
+
+    if model_type.strip().lower() == "kokoro" or export_model_type.strip().lower() == "kokoro":
+        return True
+
+    if not hasattr(model, "model_dir"):
+        return False
+
+    config = read_model_json(model.model_dir, "config.json")
+    if not isinstance(config, dict):
+        return False
+
+    if str(config.get("model_type", "")).strip().lower() == "kokoro":
+        return True
+    if str(config.get("export_model_type", "")).strip().lower() == "kokoro":
+        return True
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    for architecture in architectures:
+        if "kokoro" in str(architecture).lower():
+            return True
+    # Kokoro exports carry a phoneme `vocab` in config.json plus the compiled graph next to it.
+    if isinstance(config.get("vocab"), dict) and (Path(str(model.model_dir)) / "openvino_model.xml").is_file():
+        return True
+    return False
+
+
 def genai_gen_speech(
     model,
     prompt,
@@ -1198,10 +1241,11 @@ def genai_gen_speech(
                 )
             speaker_embedding = ov.Tensor(speaker_data.reshape(expected_shape))
 
-        # GenAI has no Kokoro text front end for zh and ja, so the caller owns the G2P and sends phonemes. The language
-        # is normalized to the tag GenAI accepts, because a regional/script alias (zh-tw, ja-jp) is not a valid Kokoro
-        # language on the C++ side.
-        if _is_voice_pack_enabled_model(model) and is_phoneme_language(language):
+        # GenAI has no Kokoro text front end for zh and ja, so the caller owns the G2P and sends phonemes. Only a
+        # Kokoro model accepts `input_type=phonemes`, so the check is on the model metadata, not on a voices/ folder.
+        # The language is normalized to the tag GenAI accepts, because a regional/script alias (zh-tw, ja-jp) is not
+        # a valid Kokoro language on the C++ side.
+        if _is_kokoro_genai_model(model) and is_phoneme_language(language):
             phoneme_language = normalize_language(language)
             prompt = phonemize(prompt, phoneme_language)
             generation_properties["language"] = phoneme_language

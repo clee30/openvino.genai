@@ -973,10 +973,15 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             gt_row = self.gt_data.iloc[idx]
             prediction_row = predictions.iloc[idx]
 
+            # A dataset can mix languages row by row, and the language decides the whisper hint and WER vs CER,
+            # so it is taken from the row that was generated, falling back to the evaluator-level default.
+            row_language = self._row_language(gt_row, prediction_row, self.speech_language)
+
             scores = self._evaluator.evaluate(
                 target_path=str(prediction_row["audio"]),
                 reference_path=str(gt_row["audio"]),
                 verbose=verbose,
+                language=row_language,
             )
             per_prompt[SPEAKER_SCORE_COL].append(scores.speaker)
             per_prompt[CONTENT_SCORE_COL].append(scores.content)
@@ -1018,6 +1023,20 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         )
 
         return pd.DataFrame(per_prompt), pd.DataFrame([aggregated])
+
+    @staticmethod
+    def _row_language(gt_row, prediction_row, default: str = "") -> str:
+        """Language a row was generated with: prediction override, then ground truth override, then default.
+
+        CSVs saved before the per-row language existed have no `speech_language` column, so the evaluator-level
+        default still applies to them.
+        """
+        for row in (prediction_row, gt_row):
+            if "speech_language" in row.index:
+                value = row["speech_language"]
+                if pd.notna(value) and str(value).strip():
+                    return str(value).strip()
+        return default
 
     @staticmethod
     def _score_text_pair(reference: str, target: str):
@@ -1163,6 +1182,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         audios = []
         texts = []
+        languages = []
         prompt_values = data["prompts"].values
         expected_shape = self._get_expected_speaker_embedding_shape(model)
 
@@ -1180,7 +1200,11 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
             speech_language = self.speech_language
             if "speech_language" in data.columns and pd.notna(data.iloc[idx]["speech_language"]):
-                speech_language = str(data.iloc[idx]["speech_language"]).strip()
+                row_language = str(data.iloc[idx]["speech_language"]).strip()
+                if row_language:
+                    # A blank cell is not an override: the row then uses the evaluator-level language, which is
+                    # also what is saved to the CSV and what score() scores the row with.
+                    speech_language = row_language
 
             speech_voice = self.speech_voice
             if "speech_voice" in data.columns and pd.notna(data.iloc[idx]["speech_voice"]):
@@ -1220,11 +1244,15 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             sf.write(audio_path, generated_audio, samplerate=generated_sr)
             audios.append(audio_path)
             texts.append(generated_text or "")
+            # Persist the language the row was actually generated with, so score() can pick the right whisper
+            # language and WER/CER metric per row instead of relying on the evaluator-level default.
+            languages.append(speech_language)
 
         return pd.DataFrame(
             {
                 "prompts": list(prompt_values),
                 "audio": audios,
+                "speech_language": languages,
                 TEXT_COL: texts,
             }
         )
