@@ -246,8 +246,10 @@ class TTSSimilarityEvaluator:
             audio = librosa.resample(audio, orig_sr=sr, target_sr=WHISPER_SAMPLE_RATE)
 
         _, whisper_language = self._resolve_language(language)
-        kwargs = {"language": whisper_language} if whisper_language else {}
-        segments = self.whisper.transcribe(audio, **kwargs)
+        # pywhispercpp stores each call's kwargs on `self._params` and keeps them for every later call, so the
+        # language must be passed every time: omitting it for a non-CER row would leave the previous zh/ja row's
+        # language active. "" is pywhispercpp's default and puts auto-detection back.
+        segments = self.whisper.transcribe(audio, language=whisper_language)
         return " ".join(seg.text.strip() for seg in segments).strip()
 
     def content_error_rate(

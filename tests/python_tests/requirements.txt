@@ -44,4 +44,5 @@ decord==0.6.0; platform_system != "Darwin"
 opencv-python==5.0.0.93
 # - kokoro TTS
 kokoro==0.9.4
-misaki[zh]==0.9.4  # zh front end for Kokoro WWB and phoneme tests (ja is opt-in; misaki[ja] needs pyopenjtalk)
+misaki[zh]==0.9.4  # zh front end for Kokoro WWB and phoneme tests
+pyopenjtalk-plus==0.4.1.post10  # ja front end for misaki.ja (prebuilt wheels; avoids pyopenjtalk source build)

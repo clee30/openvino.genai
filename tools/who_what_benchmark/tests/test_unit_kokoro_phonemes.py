@@ -155,7 +155,7 @@ def test_content_error_rate_switches_between_cer_and_wer():
     assert (name, value, norm_tgt) == ("WER", 0.0, "hello world")
 
 
-def test_transcribe_forwards_the_language_only_for_cer_languages():
+def test_transcribe_always_forwards_the_speech_language_of_each_row():
     class _Segment:
         def __init__(self, text):
             self.text = text
@@ -169,7 +169,13 @@ def test_transcribe_forwards_the_language_only_for_cer_languages():
             return [_Segment(" \u4f60\u597d ")]
 
     audio = np.zeros(16000, dtype=np.float32)
-    for language, expected_kwargs in (("zh", {"language": "zh"}), ("ja", {"language": "ja"}), ("en-us", {})):
+    # pywhispercpp stores per-call kwargs on `self._params`, so even a non-CER row must pass "" to clear a
+    # previous row's language instead of omitting the kwarg.
+    for language, expected_kwargs in (
+        ("zh", {"language": "zh"}),
+        ("ja", {"language": "ja"}),
+        ("en-us", {"language": ""}),
+    ):
         evaluator = TTSSimilarityEvaluator(whisper_model="base", language=language)
         evaluator._whisper = _Whisper()
         assert evaluator.transcribe(audio, 16000) == "\u4f60\u597d"
@@ -417,6 +423,24 @@ class _FakeWhisper:
         return [type("_Segment", (), {"text": self._transcripts.pop(0)})()]
 
 
+class _StatefulWhisper:
+    """Mimics pywhispercpp `Model._set_params`: a passed `language` is kept on the model for later calls, and a call
+    that omits the kwarg keeps whatever the previous call left behind."""
+
+    def __init__(self, transcripts: list[str]):
+        self.calls: list[dict] = []
+        self.effective: list[str | None] = []
+        self._language = None
+        self._transcripts = list(transcripts)
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        if "language" in kwargs:
+            self._language = kwargs["language"]
+        self.effective.append(self._language)
+        return [type("_Segment", (), {"text": self._transcripts.pop(0)})()]
+
+
 def _write_evaluator_csv(path, rows: list[dict]) -> str:
     pd.DataFrame(rows).to_csv(path, index=False)
     return str(path)
@@ -432,14 +456,16 @@ def _stub_tts_audio(monkeypatch):
     )
 
 
-def _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, whisper_model, speech_language, transcripts):
+def _score_two_rows(
+    tmp_path, monkeypatch, gt_rows, pred_rows, whisper_model, speech_language, transcripts, whisper_cls=_FakeWhisper
+):
     evaluator = SpeechGenerationEvaluator(
         base_model=None,
         gt_data=_write_evaluator_csv(tmp_path / "gt.csv", gt_rows),
         whisper_model=whisper_model,
         speech_language=speech_language,
     )
-    evaluator._evaluator._whisper = _FakeWhisper(transcripts)
+    evaluator._evaluator._whisper = whisper_cls(transcripts)
     per_prompt, _ = evaluator.score(_write_evaluator_csv(tmp_path / "pred.csv", pred_rows))
     return evaluator, per_prompt
 
@@ -461,9 +487,47 @@ def test_score_uses_the_speech_language_of_each_row(tmp_path, monkeypatch):
 
     evaluator, per_prompt = _score_two_rows(tmp_path, monkeypatch, gt_rows, pred_rows, "base", "", transcripts)
 
-    assert evaluator._evaluator._whisper.calls == [{}, {}, {"language": "zh"}, {"language": "zh"}]
+    assert evaluator._evaluator._whisper.calls == [
+        {"language": ""},
+        {"language": ""},
+        {"language": "zh"},
+        {"language": "zh"},
+    ]
     assert per_prompt[CONTENT_SCORE_COL].iloc[0] == 0.0
     assert per_prompt[CONTENT_SCORE_COL].iloc[1] == pytest.approx(1 - 0.25 / 0.35, abs=1e-6)
+
+
+def test_a_cer_row_does_not_leave_its_whisper_language_for_later_rows(tmp_path, monkeypatch):
+    _stub_tts_audio(monkeypatch)
+
+    # pywhispercpp keeps `self._params` between transcribe() calls, so pinning language="zh" for row 0 used to leave
+    # whisper decoding Chinese for row 1 as well. Every call must carry its own row language ("" for non-CER rows,
+    # which is pywhispercpp's auto-detect default), so scoring must not depend on row order.
+    gt_rows = [
+        {"prompts": "\u4f60\u597d", "audio": "ref0.wav", "speech_language": "zh"},
+        {"prompts": "hello world", "audio": "ref1.wav", "speech_language": "en-us"},
+    ]
+    pred_rows = [
+        {"prompts": "\u4f60\u597d", "audio": "tgt0.wav", "speech_language": "zh"},
+        {"prompts": "hello world", "audio": "tgt1.wav", "speech_language": "en-us"},
+    ]
+    # Row 0 matches on both sides (CER 0 -> content 1.0); row 1 has one extra word on the target (WER 0.5 -> 0.0).
+    transcripts = ["\u4f60\u597d", "\u4f60\u597d", "hello world foo", "hello world"]
+
+    evaluator, per_prompt = _score_two_rows(
+        tmp_path, monkeypatch, gt_rows, pred_rows, "base", "", transcripts, whisper_cls=_StatefulWhisper
+    )
+
+    # The en-us row resets the language instead of inheriting "zh" from the row before it.
+    assert evaluator._evaluator._whisper.effective == ["zh", "zh", "", ""]
+    assert evaluator._evaluator._whisper.calls == [
+        {"language": "zh"},
+        {"language": "zh"},
+        {"language": ""},
+        {"language": ""},
+    ]
+    assert per_prompt[CONTENT_SCORE_COL].iloc[0] == 1.0
+    assert per_prompt[CONTENT_SCORE_COL].iloc[1] == 0.0
 
 
 def test_generate_data_saves_the_effective_speech_language(tmp_path):
