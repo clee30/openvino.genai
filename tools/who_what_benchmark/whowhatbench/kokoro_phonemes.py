@@ -115,8 +115,8 @@ def _ja_g2p():
         from misaki import ja
     except ImportError as error:
         raise ImportError(
-            "Kokoro ja needs the Japanese front end of misaki and a dictionary back end: "
-            "pip install 'misaki[ja]' pyopenjtalk-plus"
+            "Kokoro ja needs the Japanese front end of misaki and its pyopenjtalk back end: "
+            "pip install misaki pyopenjtalk-plus"
         ) from error
     return ja.JAG2P(version="pyopenjtalk")
 

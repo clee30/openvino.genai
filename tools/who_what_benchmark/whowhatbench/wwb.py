@@ -471,7 +471,7 @@ def parse_args():
         help="Speech-generation language. For Qwen3 this can be values such as English, Chinese, or Auto. "
         "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh. "
         "GenAI has no Kokoro text front end for zh and ja, so WWB phonemizes the prompt with misaki "
-        "(pip install 'misaki[zh]' or 'misaki[ja]' pyopenjtalk-plus) and sends input_type=phonemes for them; "
+        "(pip install 'misaki[zh]' or misaki pyopenjtalk-plus) and sends input_type=phonemes for them; "
         "their content score is a character error rate and needs a multilingual whisper model "
         "(--tts-eval-whisper-model base). "
         "For speech-recognition: the language forced during transcription, in the form the model expects. "

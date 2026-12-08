@@ -181,7 +181,7 @@ def test_tts_kokoro(model_id, model_type, speech_voice, speech_language, optimum
     [
         # zh: GenAI has no Kokoro text front end, so WWB phonemizes with misaki and sends input_type=phonemes.
         # The content score is a CER over a multilingual whisper model, hence the explicit whisper model.
-        # ja is implemented the same way but not run here: it needs misaki[ja] + pyopenjtalk-plus, and the --hf
+        # ja is implemented the same way but not run here: it needs misaki + pyopenjtalk-plus, and the --hf
         # reference arm additionally needs a MeCab dictionary (unidic-lite) for Kokoro's cutlet backend.
         ("hexgrad/Kokoro-82M", "speech-generation", "zf_xiaobei", "zh", 0.90, 0.90),
     ],

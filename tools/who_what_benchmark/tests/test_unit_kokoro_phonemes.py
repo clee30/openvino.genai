@@ -108,7 +108,7 @@ def test_phonemize_zh_returns_a_payload_in_the_kokoro_alphabet():
 
 
 def test_phonemize_ja_maps_the_ascii_g_onto_the_kokoro_symbol():
-    pytest.importorskip("misaki.ja", reason="needs misaki[ja]")
+    pytest.importorskip("misaki.ja", reason="needs misaki")
     pytest.importorskip("pyopenjtalk", reason="needs pyopenjtalk-plus")
     phonemes = phonemize("\u304c\u3063\u3053\u3046", "ja")
     assert phonemes.strip()

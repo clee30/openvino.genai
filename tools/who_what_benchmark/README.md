@@ -391,7 +391,7 @@ so that comparison also carries the front-end difference.
 
 ```sh
 pip install "misaki[zh]"                  # Chinese front end
-pip install "misaki[ja]" pyopenjtalk-plus  # Japanese front end (needs a dictionary back end)
+pip install misaki pyopenjtalk-plus        # Japanese front end (pyopenjtalk back end, no dictionary download)
 
 # Collect reference audio with the Kokoro HF baseline (zh voice from the model card).
 wwb --base-model hexgrad/Kokoro-82M --gt-data kokoro_zh/gt.csv --model-type speech-generation --hf \
